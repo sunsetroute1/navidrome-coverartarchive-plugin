@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/navidrome/navidrome/plugins/pdk/go/host"
@@ -56,6 +57,27 @@ type caaImage struct {
 	Thumbnails map[string]string `json:"thumbnails"`
 }
 
+// errMiss means the album is definitively not there (not in MusicBrainz, or no art
+// in CAA). GetAlbumImages answers it with an empty response, not an error, so
+// Navidrome neither counts it against this agent nor retries the album.
+var errMiss = errors.New("not found")
+
+// defaultRetrySeconds is used when a busy answer has no usable Retry-After. MusicBrainz
+// allows about 1 request/second and answers 503 beyond that; a minute is also Navidrome's
+// own default pause for an agent.
+const defaultRetrySeconds = 60
+
+// retryLater builds the error Navidrome 0.65+ reads as "back off": the text holds the
+// token agent(retry_later:<seconds>) (plugins/capabilities.go in Navidrome). Retry-After
+// is used when it is a whole number of seconds.
+func retryLater(status int32, retryAfter string) error {
+	secs := defaultRetrySeconds
+	if n, err := strconv.Atoi(retryAfter); err == nil && n > 0 {
+		secs = n
+	}
+	return fmt.Errorf("agent(retry_later:%d): http status %d, server busy", secs, status)
+}
+
 // httpGetJSON performs a GET via Navidrome's HTTP host service and decodes JSON.
 func httpGetJSON(u string, v any) (int, error) {
 	resp, err := host.HTTPSend(host.HTTPRequest{
@@ -70,7 +92,13 @@ func httpGetJSON(u string, v any) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if resp.StatusCode != 200 {
+	switch resp.StatusCode {
+	case 200:
+	case 404:
+		return 404, errMiss
+	case 429, 503:
+		return int(resp.StatusCode), retryLater(resp.StatusCode, resp.Headers["Retry-After"])
+	default:
 		return int(resp.StatusCode), fmt.Errorf("http status %d", resp.StatusCode)
 	}
 	if v != nil {
@@ -90,7 +118,7 @@ func lucene(s string) string {
 // resolveReleaseGroupMBID searches MusicBrainz for the best release-group match.
 func resolveReleaseGroupMBID(name, artist string) (string, error) {
 	if name == "" {
-		return "", errors.New("album name required")
+		return "", errMiss
 	}
 	q := fmt.Sprintf(`releasegroup:"%s"`, lucene(name))
 	if artist != "" {
@@ -103,7 +131,7 @@ func resolveReleaseGroupMBID(name, artist string) (string, error) {
 		return "", err
 	}
 	if len(res.ReleaseGroups) == 0 {
-		return "", errors.New("no release-group match")
+		return "", errMiss
 	}
 	return res.ReleaseGroups[0].ID, nil
 }
@@ -129,12 +157,12 @@ func caaFetch(kind, mbid string) (*metadata.AlbumImagesResponse, error) {
 		chosen = &res.Images[0]
 	}
 	if chosen == nil {
-		return nil, errors.New("no images")
+		return nil, errMiss
 	}
 
 	images := buildImageList(chosen)
 	if len(images) == 0 {
-		return nil, errors.New("no usable image urls")
+		return nil, errMiss
 	}
 	return &metadata.AlbumImagesResponse{Images: images}, nil
 }
@@ -165,27 +193,42 @@ func (*caaPlugin) GetAlbumImages(req metadata.AlbumRequest) (*metadata.AlbumImag
 	pdk.Log(pdk.LogDebug, fmt.Sprintf("CAA GetAlbumImages: name=%q artist=%q mbid=%q", req.Name, req.Artist, req.MBID))
 
 	if req.MBID != "" {
-		if resp, err := caaFetch("release", req.MBID); err == nil {
+		// Only a definitive miss falls through; a busy or failed answer is returned as is.
+		resp, err := caaFetch("release", req.MBID)
+		if err == nil {
 			pdk.Log(pdk.LogInfo, fmt.Sprintf("CAA: art via release MBID %s (%d urls)", req.MBID, len(resp.Images)))
 			return resp, nil
 		}
-		if resp, err := caaFetch("release-group", req.MBID); err == nil {
+		if !errors.Is(err, errMiss) {
+			return nil, err
+		}
+		resp, err = caaFetch("release-group", req.MBID)
+		if err == nil {
 			pdk.Log(pdk.LogInfo, fmt.Sprintf("CAA: art via release-group MBID %s (%d urls)", req.MBID, len(resp.Images)))
 			return resp, nil
+		}
+		if !errors.Is(err, errMiss) {
+			return nil, err
 		}
 		pdk.Log(pdk.LogDebug, fmt.Sprintf("CAA: MBID %s had no art, falling back to search", req.MBID))
 	}
 
 	rgID, err := resolveReleaseGroupMBID(req.Name, req.Artist)
+	if errors.Is(err, errMiss) {
+		pdk.Log(pdk.LogInfo, fmt.Sprintf("CAA: no MusicBrainz match for %q / %q", req.Name, req.Artist))
+		return &metadata.AlbumImagesResponse{}, nil
+	}
 	if err != nil {
-		pdk.Log(pdk.LogInfo, fmt.Sprintf("CAA: no MusicBrainz match for %q / %q: %v", req.Name, req.Artist, err))
-		return nil, errors.New("album not found on MusicBrainz")
+		return nil, fmt.Errorf("MusicBrainz search: %w", err)
 	}
 
 	resp, err := caaFetch("release-group", rgID)
+	if errors.Is(err, errMiss) {
+		pdk.Log(pdk.LogInfo, fmt.Sprintf("CAA: no cover art for release-group %s", rgID))
+		return &metadata.AlbumImagesResponse{}, nil
+	}
 	if err != nil {
-		pdk.Log(pdk.LogInfo, fmt.Sprintf("CAA: no cover art for release-group %s: %v", rgID, err))
-		return nil, errors.New("no cover art in Cover Art Archive")
+		return nil, fmt.Errorf("Cover Art Archive: %w", err)
 	}
 	pdk.Log(pdk.LogInfo, fmt.Sprintf("CAA: art via searched release-group %s (%d urls)", rgID, len(resp.Images)))
 	return resp, nil
